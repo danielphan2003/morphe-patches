@@ -18,13 +18,12 @@ import java.nio.ByteOrder
 
 private const val SHADOWHOOK_CLASS = "Lcom/bytedance/shadowhook/ShadowHook;"
 private const val BYTEHOOK_CLASS = "Lcom/bytedance/android/bytehook/ByteHook;"
-private const val JATO_XL_CLASS = "Lcom/bytedance/common/jato/JatoXL;"
-private const val JATO_XL_CONFIG = "Lcom/bytedance/common/jato/JatoXLConfig;"
 private const val VMSDK_MONITOR_CLASS = "Lcom/bytedance/vmsdk/monitor/VmSdkMonitor;"
 private const val DEX_FILE_TYPE = "Ldalvik/system/DexFile;"
 private const val BYTE_BUFFER_WRAP = "Ljava/nio/ByteBuffer;->wrap([B)Ljava/nio/ByteBuffer;"
 
 private const val R_AARCH64_GLOB_DAT = 1025L
+private const val R_AARCH64_JUMP_SLOT = 1026L
 private const val PT_LOAD = 1
 private const val PF_X = 1
 
@@ -126,12 +125,194 @@ private fun decodeAdrpPage(pc: Long, insn: Int): Long? {
     return (pc and -4096L) + (imm.toLong() shl 12)
 }
 
-private fun encodeBranch(fromVa: Long, toVa: Long): Int {
+private fun encodeBranch(fromVa: Long, toVa: Long, link: Boolean = false): Int {
     val diff = (toVa - fromVa) shr 2
     if (diff < -(1L shl 25) || diff >= (1L shl 25)) {
         throw PatchException("GrapheneOS compat: branch target out of AArch64 B range")
     }
-    return 0x14000000 or (diff.toInt() and 0x03ffffff)
+    val op = if (link) 0x94000000.toInt() else 0x14000000
+    return op or (diff.toInt() and 0x03ffffff)
+}
+
+private fun decodeBranchTarget(pc: Long, insn: Int): Pair<Long, Boolean>? {
+    val op = insn and 0xfc000000.toInt()
+    if (op != 0x14000000 && op != 0x94000000.toInt()) return null
+    var imm = insn and 0x03ffffff
+    if ((imm and (1 shl 25)) != 0) imm -= (1 shl 26)
+    return (pc + (imm.toLong() shl 2)) to (op == 0x94000000.toInt())
+}
+
+private fun findPltEntryVa(bytes: ByteArray, sections: Map<String, ElfSection>, symName: String): Long {
+    val plt = sections[".plt"] ?: throw PatchException("GrapheneOS compat: missing .plt")
+    val relaPlt = sections[".rela.plt"] ?: throw PatchException("GrapheneOS compat: missing .rela.plt")
+    val syms = findDynSymbols(bytes, sections)
+    val (symIdx, _, _) = syms[symName]
+        ?: throw PatchException("GrapheneOS compat: missing dynamic symbol $symName")
+    val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+
+    var gotVa: Long? = null
+    val relaCount = (relaPlt.size / 24).toInt()
+    for (i in 0 until relaCount) {
+        val off = (relaPlt.offset + i * 24L).toInt()
+        val rOffset = buf.getLong(off)
+        val rInfo = buf.getLong(off + 8)
+        val rType = rInfo and 0xffffffffL
+        val rSym = (rInfo ushr 32).toInt()
+        if (rType == R_AARCH64_JUMP_SLOT && rSym == symIdx) {
+            gotVa = rOffset
+            break
+        }
+    }
+    val targetGot = gotVa
+        ?: throw PatchException("GrapheneOS compat: missing R_AARCH64_JUMP_SLOT for $symName")
+
+    val pltEnd = (plt.offset + plt.size).toInt()
+    var off = plt.offset.toInt()
+    while (off + 8 <= pltEnd) {
+        val pc = plt.addr + (off - plt.offset)
+        val w0 = buf.getInt(off)
+        val w1 = buf.getInt(off + 4)
+        val page = decodeAdrpPage(pc, w0)
+        if (page != null && (w1 and 0xffc00000.toInt()) == 0xf9400000.toInt()) {
+            val imm12 = ((w1 ushr 10) and 0xfff) shl 3
+            if (page + imm12 == targetGot) return pc
+        }
+        off += 4
+    }
+    throw PatchException("GrapheneOS compat: could not locate $symName@PLT")
+}
+
+/**
+ * Short-circuits a hook library init function (shadowhook_init or bytehook_init) right after its
+ * locked double-check to jump to its existing failure-code label, avoiding execmem syscalls while
+ * leaving mutex/status state consistent so subsequent hook calls fail cleanly.
+ */
+private fun patchHookInitToError(
+    bytes: ByteArray,
+    libName: String,
+    symName: String,
+    uninitCmpInsn: Int,
+    failMovInsn: Int,
+): ByteArray {
+    val (sections, _) = parseElf64(bytes)
+    val text = sections[".text"] ?: throw PatchException("GrapheneOS compat: $libName missing .text")
+    val syms = findDynSymbols(bytes, sections)
+    val (_, symVa, symSize) = syms[symName]
+        ?: throw PatchException("GrapheneOS compat: $libName missing $symName")
+    val out = bytes.copyOf()
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+
+    val startOff = (text.offset + (symVa - text.addr)).toInt()
+    val endOff = startOff + symSize.toInt()
+
+    val failTargets = mutableListOf<Int>()
+    val postCheckOffsets = mutableListOf<Int>()
+    var off = startOff
+    while (off + 8 <= endOff) {
+        val w = buf.getInt(off)
+        if (w == failMovInsn) {
+            failTargets += off
+        }
+        // CMP w8, #uninit followed by B.NE (already initialized)
+        if (w == uninitCmpInsn && (buf.getInt(off + 4) and 0xff00001f.toInt()) == 0x54000001) {
+            postCheckOffsets += off + 8
+        }
+        off += 4
+    }
+    val failOff = failTargets.singleOrNull()
+        ?: throw PatchException("GrapheneOS compat: expected 1 failure label in $libName $symName, found ${failTargets.size}")
+    if (postCheckOffsets.isEmpty()) {
+        throw PatchException("GrapheneOS compat: uninit check not found in $libName $symName")
+    }
+    // Use the last check (the one inside the mutex lock).
+    val patchOff = postCheckOffsets.last()
+    val patchVa = text.addr + (patchOff - text.offset)
+    val failVa = text.addr + (failOff - text.offset)
+    buf.putInt(patchOff, encodeBranch(patchVa, failVa))
+    return out
+}
+
+/**
+ * Prevents libjato.so from calling mprotect with both PROT_WRITE and PROT_EXEC (RWX), which
+ * triggers GrapheneOS TSEC_FLAG_DENY_EXECMEM, while keeping libjato.so loaded so JNI utilities
+ * like DeviceInfoUtils continue working.
+ */
+private fun patchLibJatoForExecMem(bytes: ByteArray): ByteArray {
+    val (sections, _) = parseElf64(bytes)
+    val text = sections[".text"] ?: throw PatchException("GrapheneOS compat: libjato.so missing .text")
+    val mprotectPltVa = findPltEntryVa(bytes, sections, "mprotect")
+    val out = bytes.copyOf()
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+
+    val textStart = text.offset.toInt()
+    val textEnd = (text.offset + text.size).toInt()
+
+    // Find every B/BL mprotect@PLT in .text.
+    data class PltCall(val off: Int, val va: Long, val isLink: Boolean)
+    val mprotectCalls = mutableListOf<PltCall>()
+    var off = textStart
+    while (off + 4 <= textEnd) {
+        val va = text.addr + (off - text.offset)
+        val decoded = decodeBranchTarget(va, buf.getInt(off))
+        if (decoded != null && decoded.first == mprotectPltVa) {
+            mprotectCalls += PltCall(off, va, decoded.second)
+        }
+        off += 4
+    }
+    if (mprotectCalls.isEmpty()) {
+        throw PatchException("GrapheneOS compat: no mprotect@PLT callers found in libjato.so")
+    }
+
+    // Locate inst_arm64's 11-instruction page-align + tail-call B mprotect@PLT helper (all callers pass prot=7).
+    val helperCandidates = mutableListOf<Pair<Int, PltCall>>()
+    for (call in mprotectCalls) {
+        if (call.isLink) continue
+        val helperOff = call.off - 40
+        if (helperOff < textStart) continue
+        val helperVa = text.addr + (helperOff - text.offset)
+        // Entry starts with ADRP x8, ... (loads page size) and ends with B mprotect@PLT at +40.
+        if (decodeAdrpPage(helperVa, buf.getInt(helperOff)) == null) continue
+        // Confirm at least one caller passes mov w2, #7 (0x528000e2) right before branching here.
+        var hasRwxCaller = false
+        var scan = textStart
+        while (scan + 4 <= textEnd) {
+            val scanVa = text.addr + (scan - text.offset)
+            val dec = decodeBranchTarget(scanVa, buf.getInt(scan))
+            if (dec != null && dec.first == helperVa) {
+                for (back in 1..4) {
+                    val prev = scan - back * 4
+                    if (prev >= textStart && buf.getInt(prev) == 0x528000e2) {
+                        hasRwxCaller = true
+                        break
+                    }
+                }
+            }
+            if (hasRwxCaller) break
+            scan += 4
+        }
+        if (hasRwxCaller) helperCandidates += helperOff to call
+    }
+    val (helperOff, helperTailCall) = helperCandidates.singleOrNull()
+        ?: throw PatchException("GrapheneOS compat: expected 1 inst_arm64 mprotect helper in libjato.so, found ${helperCandidates.size}")
+    val helperVa = text.addr + (helperOff - text.offset)
+    val guardOff = helperOff + 8
+    val guardVa = helperVa + 8
+
+    // At helperOff (+0):  mov w0, #-1; ret (inst_arm64 always requests RWX -> fail cleanly without syscall).
+    // At guardOff  (+8):  tbz w2, #1, +12; tbz w2, #2, +8; b helperVa; b mprotect@PLT
+    buf.putInt(helperOff, 0x12800000)                           // mov w0, #-1
+    buf.putInt(helperOff + 4, 0xd65f03c0.toInt())               // ret
+    buf.putInt(guardOff, 0x36080062)                            // tbz w2, #1, guardVa + 12 (PROT_WRITE)
+    buf.putInt(guardOff + 4, 0x36100042)                        // tbz w2, #2, guardVa + 12 (PROT_EXEC)
+    buf.putInt(guardOff + 8, encodeBranch(guardVa + 8, helperVa))
+    buf.putInt(guardOff + 12, encodeBranch(guardVa + 12, mprotectPltVa))
+
+    // Redirect all other mprotect@PLT callers in libjato.so through the RWX guard.
+    for (call in mprotectCalls) {
+        if (call.off == helperTailCall.off) continue
+        buf.putInt(call.off, encodeBranch(call.va, guardVa, call.isLink))
+    }
+    return out
 }
 
 /**
@@ -325,6 +506,34 @@ internal val grapheneOsNativeCompatPatch = rawResourcePatch {
         val libNapi = get("lib/arm64-v8a/libnapi.so")
         if (!libNapi.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libnapi.so")
         libNapi.writeBytes(patchLibNapiForMte(libNapi.readBytes()))
+
+        val libShadowHook = get("lib/arm64-v8a/libshadowhook.so")
+        if (!libShadowHook.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libshadowhook.so")
+        libShadowHook.writeBytes(
+            patchHookInitToError(
+                bytes = libShadowHook.readBytes(),
+                libName = "libshadowhook.so",
+                symName = "shadowhook_init",
+                uninitCmpInsn = 0x7100091f, // cmp w8, #2 (SHADOWHOOK_ERRNO_UNINIT)
+                failMovInsn = 0x52800188,   // mov w8, #12 (SHADOWHOOK_ERRNO_INIT_TASK)
+            ),
+        )
+
+        val libByteHook = get("lib/arm64-v8a/libbytehook.so")
+        if (!libByteHook.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libbytehook.so")
+        libByteHook.writeBytes(
+            patchHookInitToError(
+                bytes = libByteHook.readBytes(),
+                libName = "libbytehook.so",
+                symName = "bytehook_init",
+                uninitCmpInsn = 0x7100051f, // cmp w8, #1 (BYTEHOOK_STATUS_CODE_UNINIT)
+                failMovInsn = 0x52800308,   // mov w8, #24 (BYTEHOOK_STATUS_CODE_INITERR_TASK)
+            ),
+        )
+
+        val libJato = get("lib/arm64-v8a/libjato.so")
+        if (!libJato.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libjato.so")
+        libJato.writeBytes(patchLibJatoForExecMem(libJato.readBytes()))
     }
 }
 
@@ -332,7 +541,7 @@ internal val grapheneOsNativeCompatPatch = rawResourcePatch {
 val grapheneOsCompatPatch = bytecodePatch(
     name = "GrapheneOS exploit protection compatibility",
     description = "Fixes Arm MTE crashes in PrimJS (libquick.so/libnapi.so, requires ARMv8.5-A MTE CPU) " +
-        "and avoids denied memory dynamic code loading calls (ShadowHook, ByteHook, Jato, and in-memory DexFile).",
+        "and avoids denied memory dynamic code loading calls (ShadowHook, ByteHook, Jato RWX mprotect, and in-memory DexFile).",
     default = false,
 ) {
     category("Performance")
@@ -374,40 +583,7 @@ val grapheneOsCompatPatch = bytecodePatch(
             """.trimIndent(),
         )
 
-        // 3. Skip loading libjato.so (which triggers TSEC_FLAG_DENY_EXECMEM via inst_arm64).
-        val jatoXlClass = classDefByOrNull(JATO_XL_CLASS)
-            ?: throw PatchException("GrapheneOS compat: JatoXL not found")
-        val jatoXlInit = jatoXlClass.methods.singleOrNull { m ->
-            m.name == "init" && AccessFlags.STATIC.isSet(m.accessFlags) &&
-                m.parameterTypes.map(CharSequence::toString) == listOf(JATO_XL_CONFIG) && m.returnType == "Z"
-        } ?: throw PatchException("GrapheneOS compat: JatoXL.init(JatoXLConfig) not found")
-        val jatoLoaderRefs = (jatoXlInit.implementation?.instructions ?: emptyList())
-            .filter { it.opcode == Opcode.INVOKE_STATIC }
-            .mapNotNull { it.getReference<MethodReference>() }
-            .filter { it.parameterTypes.isEmpty() && it.returnType == "Z" }
-            .distinctBy { it.toString() }
-            .filter { ref ->
-                val target = classDefByOrNull(ref.definingClass)?.methods?.singleOrNull {
-                    it.name == ref.name && it.parameterTypes.isEmpty() && it.returnType == "Z"
-                }
-                target?.implementation?.instructions?.any { insn ->
-                    insn.opcode == Opcode.CONST_STRING && insn.getReference<StringReference>()?.string == "jato"
-                } == true
-            }
-        val jatoLoaderRef = jatoLoaderRefs.singleOrNull()
-            ?: throw PatchException("GrapheneOS compat: expected 1 libjato loader called from JatoXL.init, found ${jatoLoaderRefs.size}")
-        val jatoLoader = mutableClassDefBy(jatoLoaderRef.definingClass).methods.single {
-            it.name == jatoLoaderRef.name && it.parameterTypes.isEmpty() && it.returnType == "Z"
-        }
-        jatoLoader.addInstructions(
-            0,
-            """
-            const/4 v0, 0x0
-            return v0
-            """.trimIndent(),
-        )
-
-        // 4. Skip in-memory DexFile(ByteBuffer) loading so the caller uses its on-disk DexFile.loadDex fallback.
+        // 3. Skip in-memory DexFile(ByteBuffer) loading so the caller uses its on-disk DexFile.loadDex fallback.
         val inMemoryHelperClasses = mutableListOf<String>()
         classDefForEach { cls ->
             val hasByteArrayDexCtor = cls.methods.any { m ->
@@ -448,7 +624,7 @@ val grapheneOsCompatPatch = bytecodePatch(
             """.trimIndent(),
         )
 
-        // 5. Force bit 8 (0x100, PrimJS GC mode) in VmSdkMonitor.getSettingsFlag()I.
+        // 4. Force bit 8 (0x100, PrimJS GC mode) in VmSdkMonitor.getSettingsFlag()I.
         val vmSdkMonitor = mutableClassDefBy(VMSDK_MONITOR_CLASS)
         val getSettingsFlag = vmSdkMonitor.methods.singleOrNull { m ->
             m.name == "getSettingsFlag" && AccessFlags.STATIC.isSet(m.accessFlags) &&
