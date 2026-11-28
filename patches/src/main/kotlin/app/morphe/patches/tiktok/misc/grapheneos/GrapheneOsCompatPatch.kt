@@ -317,7 +317,8 @@ private fun patchLibJatoForExecMem(bytes: ByteArray): ByteArray {
 
 /**
  * Forces PrimJS's runtime constructors in libquick.so to take the ROS_GC path (mmap-based untagged
- * heap, HEAP_TAG_INNER == 0) instead of RC mode (Scudo malloc with random per-allocation MTE tags).
+ * heap, HEAP_TAG_INNER == 0) instead of RC mode (Scudo malloc with random per-allocation MTE tags),
+ * and skips LEPUS_SetRuntimeInfo's GC-to-RC downgrade (JS_ResetRuntimeForEffect).
  */
 private fun patchLibQuickForMte(bytes: ByteArray): ByteArray {
     val (sections, _) = parseElf64(bytes)
@@ -348,6 +349,47 @@ private fun patchLibQuickForMte(bytes: ByteArray): ByteArray {
             ?: throw PatchException("GrapheneOS compat: expected 1 TBNZ w0,#8 in $symName, found ${matches.size}")
         buf.putInt(patchOff, 0x14000000 or imm14)
     }
+
+    // Prevent LEPUS_SetRuntimeInfo from downgrading a GC runtime back to RC via JS_ResetRuntimeForEffect.
+    val (_, setInfoVa, setInfoSize) = syms["LEPUS_SetRuntimeInfo"]
+        ?: throw PatchException("GrapheneOS compat: libquick.so missing LEPUS_SetRuntimeInfo")
+    val resetSym = syms.entries.singleOrNull { it.key.contains("JS_ResetRuntimeForEffect") }?.value
+        ?: throw PatchException("GrapheneOS compat: libquick.so missing JS_ResetRuntimeForEffect")
+    val resetVa = resetSym.second
+    val infoStart = (text.offset + (setInfoVa - text.addr)).toInt()
+    val infoEnd = infoStart + setInfoSize.toInt()
+    val resetCalls = mutableListOf<Long>()
+    var off = infoStart
+    while (off + 4 <= infoEnd) {
+        val va = text.addr + (off - text.offset)
+        val dec = decodeBranchTarget(va, buf.getInt(off))
+        if (dec != null && dec.second && dec.first == resetVa) {
+            resetCalls += va
+        }
+        off += 4
+    }
+    val resetCallVa = resetCalls.singleOrNull()
+        ?: throw PatchException("GrapheneOS compat: expected 1 JS_ResetRuntimeForEffect call in LEPUS_SetRuntimeInfo, found ${resetCalls.size}")
+    val gcGuards = mutableListOf<Triple<Int, Long, Long>>()
+    off = infoStart
+    while (off + 4 <= infoEnd) {
+        val va = text.addr + (off - text.offset)
+        val w = buf.getInt(off)
+        // 32-bit CBZ Wt, target: 0011 0100 imm19 Rt
+        if (va < resetCallVa && (w and 0xff000000.toInt()) == 0x34000000) {
+            var imm19 = (w ushr 5) and 0x7ffff
+            if ((imm19 and (1 shl 18)) != 0) imm19 -= (1 shl 19)
+            val targetVa = va + (imm19.toLong() shl 2)
+            if (targetVa > resetCallVa) {
+                gcGuards += Triple(off, va, targetVa)
+            }
+        }
+        off += 4
+    }
+    val (guardOff, guardVa, guardTargetVa) = gcGuards.singleOrNull()
+        ?: throw PatchException("GrapheneOS compat: expected 1 GC downgrade guard CBZ in LEPUS_SetRuntimeInfo, found ${gcGuards.size}")
+    buf.putInt(guardOff, encodeBranch(guardVa, guardTargetVa))
+
     return out
 }
 
