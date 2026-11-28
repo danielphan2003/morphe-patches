@@ -1,6 +1,7 @@
 package app.morphe.patches.tiktok.misc.grapheneos
 
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.rawResourcePatch
@@ -10,17 +11,32 @@ import app.morphe.util.addInstructions
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.zip.CRC32
 
 private const val SHADOWHOOK_CLASS = "Lcom/bytedance/shadowhook/ShadowHook;"
 private const val BYTEHOOK_CLASS = "Lcom/bytedance/android/bytehook/ByteHook;"
 private const val VMSDK_MONITOR_CLASS = "Lcom/bytedance/vmsdk/monitor/VmSdkMonitor;"
+private const val ZOIN_MODULE_MANAGER_CLASS = "Lcom/bytedance/zoin/model/ModuleManager;"
 private const val DEX_FILE_TYPE = "Ldalvik/system/DexFile;"
 private const val BYTE_BUFFER_WRAP = "Ljava/nio/ByteBuffer;->wrap([B)Ljava/nio/ByteBuffer;"
+
+private data class ZoinLynxUpdate(
+    val oldKey: String,
+    val newKey: String,
+    val oldLynxCheck: Long,
+    val newLynxCheck: Long,
+    val oldBlockEnd: Long,
+    val newBlockEnd: Long,
+)
+
+private var pendingZoinLynxUpdate: ZoinLynxUpdate? = null
 
 private const val R_AARCH64_GLOB_DAT = 1025L
 private const val R_AARCH64_JUMP_SLOT = 1026L
@@ -539,6 +555,367 @@ private fun patchLibNapiForMte(bytes: ByteArray): ByteArray {
     return out
 }
 
+/**
+ * Fixes all three external-pointer (CPoint) MTE unboxing bugs in liblynx.so:
+ * 1. The HEAP_TAG_OUTER CPoint unboxer (called by lynx::lepus::Value::CPoint()), replacing the
+ *    global HEAP_TAG_OUTER stamp with CBZ + LDG so each C++ object restores its real hardware MTE tag.
+ * 2. The HEAP_TAG_OUTER native callback trampoline, clearing the tag register to 0 (mov xTag, xzr)
+ *    so code pointers remain untagged before BLR.
+ * 3. The LEPUS_TAG_LEPUS_CPOINT -> lynx::lepus::Value(void*) conversion, which mistakenly uses
+ *    HEAP_TAG_INNER (0 in GC mode) instead of restoring the Scudo MTE tag via CBZ + LDG.
+ */
+private fun patchLibLynxForMte(bytes: ByteArray): ByteArray {
+    val (sections, _) = parseElf64(bytes)
+    val text = sections[".text"] ?: throw PatchException("GrapheneOS compat: liblynx.so missing .text")
+    val relaDyn = sections[".rela.dyn"] ?: throw PatchException("GrapheneOS compat: liblynx.so missing .rela.dyn")
+    val syms = findDynSymbols(bytes, sections)
+    val (outerSymIdx, _, _) = syms["HEAP_TAG_OUTER"]
+        ?: throw PatchException("GrapheneOS compat: liblynx.so missing HEAP_TAG_OUTER symbol")
+    val (innerSymIdx, _, _) = syms["HEAP_TAG_INNER"]
+        ?: throw PatchException("GrapheneOS compat: liblynx.so missing HEAP_TAG_INNER symbol")
+    val valueVoidPtrPltVa = findPltEntryVa(bytes, sections, "_ZN4lynx5lepus5ValueC1EPv")
+
+    val out = bytes.copyOf()
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+
+    val outerGotEntries = mutableListOf<Long>()
+    val innerGotEntries = mutableListOf<Long>()
+    val relaCount = (relaDyn.size / 24).toInt()
+    for (i in 0 until relaCount) {
+        val off = (relaDyn.offset + i * 24L).toInt()
+        val rOffset = buf.getLong(off)
+        val rInfo = buf.getLong(off + 8)
+        val rType = rInfo and 0xffffffffL
+        val rSym = (rInfo ushr 32).toInt()
+        if (rType == R_AARCH64_GLOB_DAT) {
+            if (rSym == outerSymIdx) outerGotEntries += rOffset
+            if (rSym == innerSymIdx) innerGotEntries += rOffset
+        }
+    }
+    val gotVa = outerGotEntries.singleOrNull()
+        ?: throw PatchException("GrapheneOS compat: expected 1 HEAP_TAG_OUTER GOT reloc in liblynx.so, found ${outerGotEntries.size}")
+    val innerGotVa = innerGotEntries.singleOrNull()
+        ?: throw PatchException("GrapheneOS compat: expected 1 HEAP_TAG_INNER GOT reloc in liblynx.so, found ${innerGotEntries.size}")
+
+    data class GotRef(val adrpOff: Int, val gotLdrOff: Int, val gotReg: Int)
+    val refs = mutableListOf<GotRef>()
+    var off = text.offset.toInt()
+    val textEndOff = (text.offset + text.size).toInt()
+    while (off + 4 <= textEndOff) {
+        val pc = text.addr + (off - text.offset)
+        val w = buf.getInt(off)
+        val page = decodeAdrpPage(pc, w)
+        if (page != null && page == (gotVa and -4096L)) {
+            val rd = w and 31
+            for (k in 1..4) {
+                val off2 = off + k * 4
+                if (off2 + 4 > textEndOff) break
+                val w2 = buf.getInt(off2)
+                if ((w2 and 0xffc00000.toInt()) == 0xf9400000.toInt() && ((w2 ushr 5) and 31) == rd) {
+                    val imm12 = ((w2 ushr 10) and 0xfff) shl 3
+                    if (page + imm12 == gotVa) {
+                        refs += GotRef(off, off2, w2 and 31)
+                    }
+                    break
+                }
+            }
+        }
+        off += 4
+    }
+    if (refs.size != 2) {
+        throw PatchException("GrapheneOS compat: expected 2 HEAP_TAG_OUTER refs in liblynx.so, found ${refs.size}")
+    }
+
+    var patchedHelper = 0
+    var patchedCallback = 0
+    for (ref in refs) {
+        val w2 = buf.getInt(ref.adrpOff + 8)
+        val w3 = buf.getInt(ref.adrpOff + 12)
+        val w4 = buf.getInt(ref.adrpOff + 16)
+        val w5 = buf.getInt(ref.adrpOff + 20)
+        val w6 = buf.getInt(ref.adrpOff + 24)
+        val w7 = buf.getInt(ref.adrpOff + 28)
+        // Site 1: leaf helper `adrp x8; ldr x8, [x8, #off]; and x9, x1, #mask; mov w0, wzr; ldr x8, [x8]; orr x8, x8, x9; str x8, [x3]; ret`
+        if (ref.gotLdrOff == ref.adrpOff + 4 && ref.gotReg == 8 &&
+            (w2 and 0xff8003ff.toInt()) == 0x92000029.toInt() && // and x9, x1, #imm
+            w3 == 0x2a1f03e0 &&                                  // mov w0, wzr
+            w4 == 0xf9400108.toInt() &&                          // ldr x8, [x8]
+            (w5 == 0xaa090108.toInt() || w5 == 0xaa080128.toInt()) && // orr x8, x8, x9 (or x9, x8)
+            w6 == 0xf9000068.toInt() &&                          // str x8, [x3]
+            w7 == 0xd65f03c0.toInt()                             // ret
+        ) {
+            val andX8 = (w2 and 0xffffffe0.toInt()) or 8
+            buf.putInt(ref.adrpOff, andX8)                       // and x8, x1, #mask
+            buf.putInt(ref.adrpOff + 4, 0x2a1f03e0)              // mov w0, wzr
+            buf.putInt(ref.adrpOff + 8, 0xb4000048.toInt())      // cbz x8, +8
+            buf.putInt(ref.adrpOff + 12, 0xd9600108.toInt())     // ldg x8, [x8]
+            buf.putInt(ref.adrpOff + 16, 0xf9000068.toInt())     // str x8, [x3]
+            buf.putInt(ref.adrpOff + 20, 0xd65f03c0.toInt())     // ret
+            buf.putInt(ref.adrpOff + 24, 0xd503201f.toInt())     // nop
+            buf.putInt(ref.adrpOff + 28, 0xd503201f.toInt())     // nop
+            patchedHelper++
+        } else {
+            // Site 2: callback trampoline loading HEAP_TAG_OUTER for a function pointer (replace ldr xTag, [xGot] with mov xTag, xzr).
+            var ldrTagOff = -1
+            var tagReg = -1
+            for (j in 1..6) {
+                val curOff = ref.gotLdrOff + j * 4
+                if (curOff + 4 > textEndOff) break
+                val w = buf.getInt(curOff)
+                if ((w and 0xffc003e0.toInt()) == (0xf9400000.toInt() or (ref.gotReg shl 5))) {
+                    ldrTagOff = curOff
+                    tagReg = w and 31
+                    break
+                }
+            }
+            if (ldrTagOff < 0) {
+                throw PatchException("GrapheneOS compat: could not find HEAP_TAG_OUTER deref at callback site in liblynx.so")
+            }
+            buf.putInt(ldrTagOff, 0xaa1f03e0.toInt() or tagReg)  // mov xTag, xzr
+            patchedCallback++
+        }
+    }
+    if (patchedHelper != 1 || patchedCallback != 1) {
+        throw PatchException(
+            "GrapheneOS compat: expected 1 helper and 1 callback HEAP_TAG_OUTER site in liblynx.so, " +
+                "patched helper=$patchedHelper callback=$patchedCallback",
+        )
+    }
+
+    // Site 3: LEPUS_TAG_LEPUS_CPOINT -> lynx::lepus::Value(void*) unbox using HEAP_TAG_INNER helpers:
+    //   bl <load &HEAP_TAG_INNER into x8>
+    //   and x9, xSrc, #0xfffffffffffc
+    //   bl <mov x0, xThis; ldr x8, [x8]; ret>
+    //   orr x1, x9, x8
+    //   bl _ZN4lynx5lepus5ValueC1EPv@plt
+    var patchedValueVoidPtr = 0
+    off = text.offset.toInt() + 16
+    while (off + 4 <= textEndOff) {
+        val pc = text.addr + (off - text.offset)
+        val dec = decodeBranchTarget(pc, buf.getInt(off))
+        if (dec != null && dec.second && dec.first == valueVoidPtrPltVa) {
+            val wH1 = buf.getInt(off - 16)
+            val wAnd = buf.getInt(off - 12)
+            val wH2 = buf.getInt(off - 8)
+            val wOrr = buf.getInt(off - 4)
+            val h1 = decodeBranchTarget(pc - 16, wH1)
+            val h2 = decodeBranchTarget(pc - 8, wH2)
+            if (h1 != null && h1.second && h2 != null && h2.second &&
+                (wAnd and 0xfffffc1f.toInt()) == 0x927eb409.toInt() && // and x9, xSrc, #0xfffffffffffc
+                (wOrr == 0xaa080121.toInt() || wOrr == 0xaa090101.toInt()) // orr x1, x9, x8 (or x8, x9)
+            ) {
+                val h1Off = (text.offset + (h1.first - text.addr)).toInt()
+                val h2Off = (text.offset + (h2.first - text.addr)).toInt()
+                val h1Page = decodeAdrpPage(h1.first, buf.getInt(h1Off))
+                val h1Ldr = buf.getInt(h1Off + 4)
+                val h1Ret = buf.getInt(h1Off + 8)
+                val h2Mov = buf.getInt(h2Off)
+                val h2Ldr = buf.getInt(h2Off + 4)
+                val h2Ret = buf.getInt(h2Off + 8)
+                val h1GotOk = h1Page != null &&
+                    (h1Ldr and 0xffc003ff.toInt()) == 0xf9400108.toInt() &&
+                    h1Page + (((h1Ldr ushr 10) and 0xfff) shl 3) == innerGotVa &&
+                    h1Ret == 0xd65f03c0.toInt()
+                val h2Ok = (h2Mov and 0xffe0ffff.toInt()) == 0xaa0003e0.toInt() && // mov x0, xThis
+                    h2Ldr == 0xf9400108.toInt() &&                                 // ldr x8, [x8]
+                    h2Ret == 0xd65f03c0.toInt()                                    // ret
+                if (h1GotOk && h2Ok) {
+                    buf.putInt(off - 16, (wAnd and 0xffffffe0.toInt()) or 1)       // and x1, xSrc, #0xfffffffffffc
+                    buf.putInt(off - 12, h2Mov)                                    // mov x0, xThis
+                    buf.putInt(off - 8, 0xb4000041.toInt())                        // cbz x1, +8
+                    buf.putInt(off - 4, 0xd9600021.toInt())                        // ldg x1, [x1]
+                    patchedValueVoidPtr++
+                }
+            }
+        }
+        off += 4
+    }
+    if (patchedValueVoidPtr != 1) {
+        throw PatchException(
+            "GrapheneOS compat: expected 1 Value(void*) CPoint unbox site in liblynx.so, found $patchedValueVoidPtr",
+        )
+    }
+    return out
+}
+
+/**
+ * Fixes all 5 "__WASM_PRIVATE__" CPoint unboxing sites in libwasm.so, which store an external C++
+ * pointer via LEPUS_TAG_LEPUS_CPOINT (0xffff000000000001) but unbox it with HEAP_TAG_INNER (0 in
+ * GC mode) instead of restoring its Scudo Arm MTE tag via CBZ + LDG.
+ */
+private fun patchLibWasmForMte(bytes: ByteArray): ByteArray {
+    val (sections, _) = parseElf64(bytes)
+    val text = sections[".text"] ?: throw PatchException("GrapheneOS compat: libwasm.so missing .text")
+    val rodata = sections[".rodata"] ?: throw PatchException("GrapheneOS compat: libwasm.so missing .rodata")
+    val relaDyn = sections[".rela.dyn"] ?: throw PatchException("GrapheneOS compat: libwasm.so missing .rela.dyn")
+    val syms = findDynSymbols(bytes, sections)
+    val (innerSymIdx, _, _) = syms["HEAP_TAG_INNER"]
+        ?: throw PatchException("GrapheneOS compat: libwasm.so missing HEAP_TAG_INNER symbol")
+    val getPropPltVa = findPltEntryVa(bytes, sections, "LEPUS_GetPropertyStr")
+
+    val out = bytes.copyOf()
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+
+    val innerGotEntries = mutableListOf<Long>()
+    val relaCount = (relaDyn.size / 24).toInt()
+    for (i in 0 until relaCount) {
+        val off = (relaDyn.offset + i * 24L).toInt()
+        val rOffset = buf.getLong(off)
+        val rInfo = buf.getLong(off + 8)
+        if ((rInfo and 0xffffffffL) == R_AARCH64_GLOB_DAT && (rInfo ushr 32).toInt() == innerSymIdx) {
+            innerGotEntries += rOffset
+        }
+    }
+    val innerGotVa = innerGotEntries.singleOrNull()
+        ?: throw PatchException("GrapheneOS compat: expected 1 HEAP_TAG_INNER GOT reloc in libwasm.so, found ${innerGotEntries.size}")
+
+    val needle = "__WASM_PRIVATE__\u0000".toByteArray(Charsets.US_ASCII)
+    var strFileOff = -1
+    val roStart = rodata.offset.toInt()
+    val roEnd = (rodata.offset + rodata.size).toInt() - needle.size
+    outer@ for (i in roStart..roEnd) {
+        for (j in needle.indices) {
+            if (out[i + j] != needle[j]) continue@outer
+        }
+        strFileOff = i
+        break
+    }
+    if (strFileOff < 0) {
+        throw PatchException("GrapheneOS compat: could not find __WASM_PRIVATE__ string in libwasm.so")
+    }
+    val strVa = rodata.addr + (strFileOff - rodata.offset)
+
+    var patched = 0
+    val textStart = text.offset.toInt()
+    val textEnd = (text.offset + text.size).toInt()
+    var off = textStart
+    while (off + 4 <= textEnd) {
+        val pc = text.addr + (off - text.offset)
+        val dec = decodeBranchTarget(pc, buf.getInt(off))
+        if (dec != null && dec.second && dec.first == getPropPltVa) {
+            // Confirm x2 was loaded with "__WASM_PRIVATE__" in the 8 instructions before the call.
+            var loadedStr = false
+            for (back in 1..8) {
+                val pOff = off - back * 4
+                if (pOff < textStart) break
+                val pPc = text.addr + (pOff - text.offset)
+                val pPage = decodeAdrpPage(pPc, buf.getInt(pOff))
+                if (pPage != null && (buf.getInt(pOff) and 31) == 2 && pPage == (strVa and -4096L)) {
+                    for (fwd in 1 until back) {
+                        val aW = buf.getInt(pOff + fwd * 4)
+                        // ADD x2, x2, #uimm12
+                        if ((aW and 0xffc003ff.toInt()) == 0x91000042.toInt() &&
+                            pPage + ((aW ushr 10) and 0xfff) == strVa
+                        ) {
+                            loadedStr = true
+                            break
+                        }
+                    }
+                }
+                if (loadedStr) break
+            }
+            if (loadedStr) {
+                // Scan the unboxing block right after BL LEPUS_GetPropertyStr@plt up to `orr xDst, x9, x8`.
+                var orrOff = -1
+                var dstReg = -1
+                for (k in 1..8) {
+                    val curOff = off + k * 4
+                    if (curOff + 4 > textEnd) break
+                    val w = buf.getInt(curOff)
+                    if ((w and 0xffffffe0.toInt()) == 0xaa080120.toInt() ||
+                        (w and 0xffffffe0.toInt()) == 0xaa090100.toInt()
+                    ) {
+                        orrOff = curOff
+                        dstReg = w and 31
+                        break
+                    }
+                }
+                if (orrOff < 0) {
+                    throw PatchException("GrapheneOS compat: could not find __WASM_PRIVATE__ ORR in libwasm.so at 0x${pc.toString(16)}")
+                }
+                val blockStart = off + 4
+                val slotCount = (orrOff - blockStart) / 4 + 1
+                val keptCalleeGot = mutableListOf<Int>()
+                val interleaved = mutableListOf<Int>()
+                var sawAnd = false
+                var sawTagLdr = false
+                var gotRegInBlock = -1
+                var i = 0
+                while (i < slotCount - 1) {
+                    val curOff = blockStart + i * 4
+                    val curPc = text.addr + (curOff - text.offset)
+                    val w = buf.getInt(curOff)
+                    val page = decodeAdrpPage(curPc, w)
+                    if (page != null && page == (innerGotVa and -4096L) && i + 1 < slotCount - 1) {
+                        val rd = w and 31
+                        val wNext = buf.getInt(curOff + 4)
+                        if ((wNext and 0xffc003e0.toInt()) == (0xf9400000.toInt() or (rd shl 5)) &&
+                            page + (((wNext ushr 10) and 0xfff) shl 3) == innerGotVa
+                        ) {
+                            gotRegInBlock = wNext and 31
+                            // Preserve callee-saved GOT pointer loads (e.g. x25) for later JS-heap uses in the function.
+                            if (gotRegInBlock in 19..28) {
+                                keptCalleeGot += w
+                                keptCalleeGot += wNext
+                            }
+                            i += 2
+                            continue
+                        }
+                    }
+                    if (w == 0x927eb409.toInt()) { // and x9, x0, #0xfffffffffffc
+                        sawAnd = true
+                    } else if ((w and 0xfffffc1f.toInt()) == 0xf9400008.toInt()) { // ldr x8, [xGot]
+                        val baseReg = (w ushr 5) and 31
+                        if (gotRegInBlock >= 0 && baseReg != gotRegInBlock) {
+                            throw PatchException("GrapheneOS compat: unexpected tag load base reg in libwasm.so at 0x${curPc.toString(16)}")
+                        }
+                        sawTagLdr = true
+                    } else {
+                        interleaved += w
+                    }
+                    i++
+                }
+                if (!sawAnd || !sawTagLdr) {
+                    throw PatchException("GrapheneOS compat: incomplete __WASM_PRIVATE__ unbox pattern in libwasm.so at 0x${pc.toString(16)}")
+                }
+                val emitted = mutableListOf<Int>()
+                emitted += keptCalleeGot
+                emitted += (0x927eb400.toInt() or dstReg)                              // and xDst, x0, #0xfffffffffffc
+                emitted += (0xb4000040.toInt() or dstReg)                              // cbz xDst, +8
+                emitted += (0xd9600000.toInt() or (dstReg shl 5) or dstReg)            // ldg xDst, [xDst]
+                emitted += interleaved
+                if (emitted.size > slotCount) {
+                    throw PatchException(
+                        "GrapheneOS compat: replacement (${emitted.size}) exceeds $slotCount slots in libwasm.so at 0x${pc.toString(16)}",
+                    )
+                }
+                while (emitted.size < slotCount) emitted += 0xd503201f.toInt() // nop
+                for (s in emitted.indices) {
+                    buf.putInt(blockStart + s * 4, emitted[s])
+                }
+                patched++
+            }
+        }
+        off += 4
+    }
+    if (patched != 5) {
+        throw PatchException("GrapheneOS compat: expected 5 __WASM_PRIVATE__ unbox sites in libwasm.so, patched $patched")
+    }
+    return out
+}
+
+private fun zoinCheckNumber(bytes: ByteArray): Long {
+    val crc = CRC32()
+    crc.update(bytes)
+    return (crc.value and 0xffffffffL) + bytes.size.toLong()
+}
+
+private fun md5Middle16(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("MD5").digest(bytes)
+    val hex = digest.joinToString("") { "%02x".format(it) }
+    return hex.substring(8, 24)
+}
+
 internal val grapheneOsNativeCompatPatch = rawResourcePatch {
     execute {
         val libQuick = get("lib/arm64-v8a/libquick.so")
@@ -548,6 +925,10 @@ internal val grapheneOsNativeCompatPatch = rawResourcePatch {
         val libNapi = get("lib/arm64-v8a/libnapi.so")
         if (!libNapi.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libnapi.so")
         libNapi.writeBytes(patchLibNapiForMte(libNapi.readBytes()))
+
+        val libWasm = get("lib/arm64-v8a/libwasm.so")
+        if (!libWasm.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libwasm.so")
+        libWasm.writeBytes(patchLibWasmForMte(libWasm.readBytes()))
 
         val libShadowHook = get("lib/arm64-v8a/libshadowhook.so")
         if (!libShadowHook.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libshadowhook.so")
@@ -576,13 +957,77 @@ internal val grapheneOsNativeCompatPatch = rawResourcePatch {
         val libJato = get("lib/arm64-v8a/libjato.so")
         if (!libJato.isFile) throw PatchException("GrapheneOS compat: missing lib/arm64-v8a/libjato.so")
         libJato.writeBytes(patchLibJatoForExecMem(libJato.readBytes()))
+
+        // Patch liblynx.so inside Zoin's SKCL archive (liblynxsuit.so) and update assets/zoin/metadata.txt.
+        val metaFile = get("assets/zoin/metadata.txt")
+        val lynxSuitFile = get("lib/arm64-v8a/liblynxsuit.so")
+        if (!metaFile.isFile || !lynxSuitFile.isFile) {
+            throw PatchException("GrapheneOS compat: missing Zoin lynxsuit files")
+        }
+        val origMetaBytes = metaFile.readBytes()
+        val origMetaText = origMetaBytes.toString(Charsets.UTF_8)
+        val oldKey = md5Middle16(origMetaBytes)
+
+        val lynxEntryRegex = Regex(
+            """(moduleName:lynxsuit[\s\S]*?abiName:arm64-v8a\r?\nfiles:[^\r\n]*?liblynx\.so\|liblynxsuit_1\.so\|)(\d+)\|(\d+)\|(\d+)(\|0\|(\d+)\|\6:)""",
+        )
+        val lynxMatch = lynxEntryRegex.find(origMetaText)
+            ?: throw PatchException("GrapheneOS compat: could not locate arm64-v8a liblynx.so entry in assets/zoin/metadata.txt")
+        val lynxStart = lynxMatch.groupValues[2].toInt()
+        val lynxEnd = lynxMatch.groupValues[3].toInt()
+        val oldLynxCheck = lynxMatch.groupValues[4].toLong()
+        val lynxLen = lynxEnd - lynxStart
+
+        val blockRegex = Regex(
+            """(moduleName:lynxsuit[\s\S]*?abiName:arm64-v8a[\s\S]*?\r?\nblocks:liblynxsuit\.so\|liblynxsuit_1\.so\|0\|)(\d+)(:)""",
+        )
+        val blockMatch = blockRegex.find(origMetaText)
+            ?: throw PatchException("GrapheneOS compat: could not locate arm64-v8a liblynxsuit.so block in assets/zoin/metadata.txt")
+        val oldBlockEnd = blockMatch.groupValues[2].toLong()
+
+        val (newLynxSuit, newBlockEnd, patchedLynx) = patchSkclMember(
+            orig = lynxSuitFile.readBytes(),
+            rangeStart = lynxStart,
+            rangeLen = lynxLen,
+        ) { origLynx ->
+            val gotCheck = zoinCheckNumber(origLynx)
+            if (gotCheck != oldLynxCheck) {
+                throw PatchException("GrapheneOS compat: decompressed liblynx.so check mismatch ($gotCheck != $oldLynxCheck)")
+            }
+            patchLibLynxForMte(origLynx)
+        }
+        val newLynxCheck = zoinCheckNumber(patchedLynx)
+        lynxSuitFile.writeBytes(newLynxSuit)
+
+        val updatedMeta1 = origMetaText.replaceRange(
+            lynxMatch.range,
+            "${lynxMatch.groupValues[1]}${lynxMatch.groupValues[2]}|${lynxMatch.groupValues[3]}|$newLynxCheck${lynxMatch.groupValues[5]}",
+        )
+        val blockMatch2 = blockRegex.find(updatedMeta1)
+            ?: throw PatchException("GrapheneOS compat: lost arm64-v8a liblynxsuit.so block after metadata update")
+        val updatedMetaText = updatedMeta1.replaceRange(
+            blockMatch2.range,
+            "${blockMatch2.groupValues[1]}$newBlockEnd${blockMatch2.groupValues[3]}",
+        )
+        val newMetaBytes = updatedMetaText.toByteArray(Charsets.UTF_8)
+        metaFile.writeBytes(newMetaBytes)
+        val newKey = md5Middle16(newMetaBytes)
+
+        pendingZoinLynxUpdate = ZoinLynxUpdate(
+            oldKey = oldKey,
+            newKey = newKey,
+            oldLynxCheck = oldLynxCheck,
+            newLynxCheck = newLynxCheck,
+            oldBlockEnd = oldBlockEnd,
+            newBlockEnd = newBlockEnd,
+        )
     }
 }
 
 @Suppress("unused")
 val grapheneOsCompatPatch = bytecodePatch(
     name = "GrapheneOS exploit protection compatibility",
-    description = "Fixes Arm MTE crashes in PrimJS (libquick.so/libnapi.so, requires ARMv8.5-A MTE CPU) " +
+    description = "Fixes Arm MTE crashes in PrimJS/Lynx/Wasm (libquick.so, libnapi.so, liblynx.so, libwasm.so, requires ARMv8.5-A MTE CPU) " +
         "and avoids denied memory dynamic code loading calls (ShadowHook, ByteHook, Jato RWX mprotect, and in-memory DexFile).",
     default = false,
 ) {
@@ -682,5 +1127,49 @@ val grapheneOsCompatPatch = bytecodePatch(
             val reg = getSettingsFlag.getInstruction<OneRegisterInstruction>(idx).registerA
             getSettingsFlag.addInstructions(idx, "or-int/lit16 v$reg, v$reg, 0x100")
         }
+    }
+
+    finalize {
+        // 5. Update hardcoded Zoin metadata key, liblynx.so checkNumber, and liblynxsuit.so blockEndOffset in ModuleManager.
+        val update = pendingZoinLynxUpdate
+            ?: throw PatchException("GrapheneOS compat: Zoin lynxsuit metadata update not computed")
+        pendingZoinLynxUpdate = null
+
+        val moduleManager = mutableClassDefBy(ZOIN_MODULE_MANAGER_CLASS)
+        val initModules = moduleManager.methods.singleOrNull { it.name == "initModuleInfos" }
+            ?: throw PatchException("GrapheneOS compat: ModuleManager.initModuleInfos not found")
+        val insns = initModules.implementation?.instructions?.toList()
+            ?: throw PatchException("GrapheneOS compat: ModuleManager.initModuleInfos has no implementation")
+
+        val keyIndices = mutableListOf<Int>()
+        val checkIndices = mutableListOf<Int>()
+        val blockEndIndices = mutableListOf<Int>()
+        for ((idx, insn) in insns.withIndex()) {
+            if ((insn.opcode == Opcode.CONST_STRING || insn.opcode == Opcode.CONST_STRING_JUMBO) &&
+                insn.getReference<StringReference>()?.string == update.oldKey
+            ) {
+                keyIndices += idx
+            } else if (insn.opcode == Opcode.CONST_WIDE && insn is WideLiteralInstruction) {
+                when (insn.wideLiteral) {
+                    update.oldLynxCheck -> checkIndices += idx
+                    update.oldBlockEnd -> blockEndIndices += idx
+                }
+            }
+        }
+        val keyIdx = keyIndices.singleOrNull()
+            ?: throw PatchException("GrapheneOS compat: expected 1 Zoin key '${update.oldKey}' in initModuleInfos, found ${keyIndices.size}")
+        val checkIdx = checkIndices.singleOrNull()
+            ?: throw PatchException("GrapheneOS compat: expected 1 liblynx checkNumber ${update.oldLynxCheck} in initModuleInfos, found ${checkIndices.size}")
+        val blockEndIdx = blockEndIndices.singleOrNull()
+            ?: throw PatchException("GrapheneOS compat: expected 1 liblynxsuit blockEnd ${update.oldBlockEnd} in initModuleInfos, found ${blockEndIndices.size}")
+
+        val keyReg = (insns[keyIdx] as OneRegisterInstruction).registerA
+        val checkReg = (insns[checkIdx] as OneRegisterInstruction).registerA
+        val blockEndReg = (insns[blockEndIdx] as OneRegisterInstruction).registerA
+
+        val keyOp = if (insns[keyIdx].opcode == Opcode.CONST_STRING_JUMBO) "const-string/jumbo" else "const-string"
+        initModules.replaceInstruction(keyIdx, "$keyOp v$keyReg, \"${update.newKey}\"")
+        initModules.replaceInstruction(checkIdx, "const-wide v$checkReg, 0x${update.newLynxCheck.toString(16)}L")
+        initModules.replaceInstruction(blockEndIdx, "const-wide v$blockEndReg, 0x${update.newBlockEnd.toString(16)}L")
     }
 }
