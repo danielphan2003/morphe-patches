@@ -6,6 +6,8 @@ import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.bytecodePatch
+import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
+import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
@@ -13,7 +15,6 @@ import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
-import com.android.tools.smali.dexlib2.mutable.MutableMethod
 
 private const val AD_VIEWS = "Lapp/danielphan2003/patches/zalo/AdViews;"
 private const val AD_HOOKS = "Lapp/danielphan2003/patches/zalo/AdHooks;"
@@ -250,7 +251,7 @@ private fun BytecodePatchContext.patchAdtimaRequests() {
     }
 }
 
-private fun hookConstructors(cls: com.android.tools.smali.dexlib2.mutable.MutableClassDef, smali: (MutableMethod) -> String) {
+private fun hookConstructors(cls: MutableClass, smali: (MutableMethod) -> String) {
     var hooked = 0
     for (m in cls.methods) {
         if (m.name != "<init>") continue
