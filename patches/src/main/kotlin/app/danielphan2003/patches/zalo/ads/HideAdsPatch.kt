@@ -66,13 +66,12 @@ val hideAdsPatch = bytecodePatch(
     }
 }
 
-context(_: BytecodePatchContext)
-private fun patchFeedPreCheck() {
+private fun BytecodePatchContext.patchFeedPreCheck() {
     val hits = ArrayList<Pair<String, String>>()
     classDefForEach { cls ->
         for (m in cls.methods) {
             if (!AccessFlags.STATIC.isSet(m.accessFlags)) continue
-            if (m.returnType != "Z" || m.parameterTypes.size != 1 || m.parameterTypes[0] != "Lorg/json/JSONObject;") {
+            if (m.returnType != "Z" || m.parameterTypes.size != 1 || m.parameterTypes[0].toString() != "Lorg/json/JSONObject;") {
                 continue
             }
             val insns = m.implementation?.instructions ?: continue
@@ -84,7 +83,7 @@ private fun patchFeedPreCheck() {
                 if (ref is MethodReference &&
                     ref.definingClass == "Lorg/json/JSONArray;" &&
                     ref.name == "get" &&
-                    ref.parameterTypes == listOf("I") &&
+                    ref.parameterTypes.map { it.toString() } == listOf("I") &&
                     ref.returnType == "Ljava/lang/Object;"
                 ) {
                     hasJsonArrayGet = true
@@ -101,7 +100,7 @@ private fun patchFeedPreCheck() {
     val method = mutableClassDefBy(clsType).methods.single {
         it.name == methodName &&
             AccessFlags.STATIC.isSet(it.accessFlags) &&
-            it.parameterTypes == listOf("Lorg/json/JSONObject;") &&
+            it.parameterTypes.map { p -> p.toString() } == listOf("Lorg/json/JSONObject;") &&
             it.returnType == "Z"
     }
     val impl = method.implementation ?: throw PatchException("Hide ads: feed pre-check has no code")
@@ -124,8 +123,7 @@ private fun patchFeedPreCheck() {
     }
 }
 
-context(_: BytecodePatchContext)
-private fun patchFeedZinstantCard() {
+private fun BytecodePatchContext.patchFeedZinstantCard() {
     val cls = mutableClassDefBy(FEED_ZINSTANT_VIEW)
     hookConstructors(cls) {
         "invoke-static/range { p0 .. p0 }, $AD_VIEWS->hide(Landroid/view/View;)V"
@@ -144,8 +142,7 @@ private fun patchFeedZinstantCard() {
     }
 }
 
-context(_: BytecodePatchContext)
-private fun patchChatListAds() {
+private fun BytecodePatchContext.patchChatListAds() {
     val cls = mutableClassDefBy(CHAT_AD_VIEW)
     hookConstructors(cls) {
         "invoke-static/range { p0 .. p0 }, $AD_VIEWS->hide(Landroid/view/View;)V"
@@ -155,7 +152,7 @@ private fun patchChatListAds() {
             it.name != "<init>" &&
             it.returnType == "V" &&
             it.parameterTypes.size == 3 &&
-            it.parameterTypes[2] == "Z"
+            it.parameterTypes[2].toString() == "Z"
     } ?: throw PatchException("Hide ads: could not uniquely locate ZinstantAdItemView bind method")
 
     bind.addInstructions(
@@ -167,8 +164,7 @@ private fun patchChatListAds() {
     )
 }
 
-context(_: BytecodePatchContext)
-private fun patchAdSlotConfig() {
+private fun BytecodePatchContext.patchAdSlotConfig() {
     val storyCalls = LinkedHashSet<Pair<String, String>>()
     val communityCalls = LinkedHashSet<Pair<String, String>>()
 
@@ -176,7 +172,7 @@ private fun patchAdSlotConfig() {
         val insns = method.implementation?.instructions ?: return
         for (insn in insns) {
             val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: continue
-            if (ref.returnType == "I" && ref.parameterTypes == listOf("Ljava/lang/String;", "I")) {
+            if (ref.returnType == "I" && ref.parameterTypes.map { it.toString() } == listOf("Ljava/lang/String;", "I")) {
                 out += ref.definingClass to ref.name
             }
         }
@@ -204,7 +200,7 @@ private fun patchAdSlotConfig() {
     val getter = mutableClassDefBy(clsType).methods.single {
         AccessFlags.STATIC.isSet(it.accessFlags) &&
             it.name == methodName &&
-            it.parameterTypes == listOf("Ljava/lang/String;", "I") &&
+            it.parameterTypes.map { p -> p.toString() } == listOf("Ljava/lang/String;", "I") &&
             it.returnType == "I"
     }
     getter.addInstructions(
@@ -221,8 +217,7 @@ private fun patchAdSlotConfig() {
     )
 }
 
-context(_: BytecodePatchContext)
-private fun patchShortVideoAds() {
+private fun BytecodePatchContext.patchShortVideoAds() {
     val complexAds = mutableClassDefBy(COMPLEX_ADS)
     hookConstructors(complexAds) {
         "invoke-static/range { p0 .. p0 }, $AD_HOOKS->emptyNestedLists(Ljava/lang/Object;)V"
@@ -235,8 +230,7 @@ private fun patchShortVideoAds() {
     }
 }
 
-context(_: BytecodePatchContext)
-private fun patchAdtimaRequests() {
+private fun BytecodePatchContext.patchAdtimaRequests() {
     var blocked = 0
     for (type in ADTIMA_CLASSES) {
         val cls = classDefByOrNull(type)?.let { mutableClassDefBy(it) } ?: continue

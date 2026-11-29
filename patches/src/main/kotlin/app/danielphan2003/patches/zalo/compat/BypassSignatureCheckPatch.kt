@@ -252,5 +252,5 @@ private fun isTargetGetPackageInfo(ref: MethodReference): Boolean =
         ref.name == "getPackageInfo" &&
         ref.returnType == PACKAGE_INFO_RETURN &&
         ref.parameterTypes.size == 2 &&
-        ref.parameterTypes[0] == "Ljava/lang/String;" &&
-        (ref.parameterTypes[1] == "I" || ref.parameterTypes[1] == PACKAGE_INFO_FLAGS_TYPE)
+        ref.parameterTypes[0].toString() == "Ljava/lang/String;" &&
+        (ref.parameterTypes[1].toString() == "I" || ref.parameterTypes[1].toString() == PACKAGE_INFO_FLAGS_TYPE)

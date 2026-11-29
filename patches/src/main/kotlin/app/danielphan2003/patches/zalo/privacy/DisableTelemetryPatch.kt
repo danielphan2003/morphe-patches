@@ -113,8 +113,7 @@ val disableTelemetryPatch = bytecodePatch(
     }
 }
 
-context(_: BytecodePatchContext)
-private fun patchCrashlytics() {
+private fun BytecodePatchContext.patchCrashlytics() {
     // 1. DataCollectionArbiter.isAutomaticDataCollectionEnabled() -> false
     val arbiterClasses = ArrayList<String>()
     classDefForEach { cls ->
@@ -187,15 +186,14 @@ private fun patchCrashlytics() {
             !AccessFlags.STATIC.isSet(it.accessFlags) &&
                 !AccessFlags.NATIVE.isSet(it.accessFlags) &&
                 it.returnType == "Z" &&
-                it.parameterTypes == listOf("Ljava/lang/String;", "Landroid/content/res/AssetManager;")
+                it.parameterTypes.map { p -> p.toString() } == listOf("Ljava/lang/String;", "Landroid/content/res/AssetManager;")
         }.forEach { m ->
             m.addInstructions(0, "const/4 v0, 0x0\nreturn v0")
         }
     }
 }
 
-context(_: BytecodePatchContext)
-private fun patchFirebaseAnalytics() {
+private fun BytecodePatchContext.patchFirebaseAnalytics() {
     val hits = ArrayList<Pair<String, String>>()
     classDefForEach { cls ->
         for (m in cls.methods) {
@@ -215,7 +213,7 @@ private fun patchFirebaseAnalytics() {
         ?.mapNotNull { (it as? ReferenceInstruction)?.reference as? MethodReference }
         ?.filter {
             it.definingClass == clsType &&
-                it.parameterTypes == listOf("Ljava/lang/String;") &&
+                it.parameterTypes.map { p -> p.toString() } == listOf("Ljava/lang/String;") &&
                 it.returnType == "Ljava/lang/Boolean;"
         }
         ?.map { it.name }
@@ -234,7 +232,7 @@ private fun patchFirebaseAnalytics() {
 
     val flagReader = cls.methods.single {
         it.name == flagReaderName &&
-            it.parameterTypes == listOf("Ljava/lang/String;") &&
+            it.parameterTypes.map { p -> p.toString() } == listOf("Ljava/lang/String;") &&
             it.returnType == "Ljava/lang/Boolean;"
     }
     flagReader.addInstructions(
@@ -250,8 +248,7 @@ private fun patchFirebaseAnalytics() {
     )
 }
 
-context(_: BytecodePatchContext)
-private fun patchAdvertisingId() {
+private fun BytecodePatchContext.patchAdvertisingId() {
     val client = mutableClassDefBy(ADVERTISING_ID_CLIENT)
     val zeroInfoSmali =
         """
@@ -262,7 +259,7 @@ private fun patchAdvertisingId() {
             return-object v0
         """
     client.methods.singleOrNull {
-        it.name == "getAdvertisingIdInfo" && it.parameterTypes == listOf("Landroid/content/Context;")
+        it.name == "getAdvertisingIdInfo" && it.parameterTypes.map { p -> p.toString() } == listOf("Landroid/content/Context;")
     }?.addInstructions(0, zeroInfoSmali)
         ?: throw PatchException("Disable telemetry: missing AdvertisingIdClient.getAdvertisingIdInfo")
 
@@ -276,8 +273,7 @@ private fun patchAdvertisingId() {
     }?.addInstructions(0, "return-void")
 }
 
-context(_: BytecodePatchContext)
-private fun patchAnalyticsDatabase() {
+private fun BytecodePatchContext.patchAnalyticsDatabase() {
     val analyticsDbClass = classDefBy(ANALYTICS_DB)
     val roomDatabaseType = analyticsDbClass.superclass
         ?: throw PatchException("Disable telemetry: $ANALYTICS_DB has no superclass")
@@ -306,7 +302,7 @@ private fun patchAnalyticsDatabase() {
         ) {
             continue
         }
-        if (m.parameterTypes.size != 1 || m.parameterTypes[0] !in INSERT_ENTITY_PARAMS) continue
+        if (m.parameterTypes.size != 1 || m.parameterTypes[0].toString() !in INSERT_ENTITY_PARAMS) continue
         val skipReturn = when (m.returnType) {
             "V" -> "return-void"
             "J" -> "const-wide/16 v0, -0x1\nreturn-wide v0"
@@ -334,8 +330,7 @@ private fun patchAnalyticsDatabase() {
     }
 }
 
-context(_: BytecodePatchContext)
-private fun findDatabaseField(startType: String, roomDatabaseType: String): FieldReference? {
+private fun BytecodePatchContext.findDatabaseField(startType: String, roomDatabaseType: String): FieldReference? {
     var cur: ClassDef? = classDefByOrNull(startType)
     while (cur != null && cur.type != "Ljava/lang/Object;") {
         val hit = cur.instanceFields.firstOrNull { it.type == roomDatabaseType }
@@ -345,8 +340,7 @@ private fun findDatabaseField(startType: String, roomDatabaseType: String): Fiel
     return null
 }
 
-context(_: BytecodePatchContext)
-private fun patchAdsTracking() {
+private fun BytecodePatchContext.patchAdsTracking() {
     val receiverHits = ArrayList<String>()
     val managerHits = ArrayList<String>()
 
@@ -355,7 +349,7 @@ private fun patchAdsTracking() {
             val strings = methodStrings(m)
             if (m.name == "onReceive" &&
                 m.returnType == "V" &&
-                m.parameterTypes == listOf("Landroid/content/Context;", "Landroid/content/Intent;") &&
+                m.parameterTypes.map { it.toString() } == listOf("Landroid/content/Context;", "Landroid/content/Intent;") &&
                 "com.zing.zalo.ads.receiver.AdsTrackingManager.HitUrls" in strings &&
                 "com.zing.zalo.ads.receiver.AdsTrackingManager.SubmitBatch" in strings
             ) {
@@ -370,7 +364,7 @@ private fun patchAdsTracking() {
     val receiverType = receiverHits.distinct().singleOrNull()
         ?: throw PatchException("Disable telemetry: expected 1 AdsTrackingReceiver, found $receiverHits")
     mutableClassDefBy(receiverType).methods.single {
-        it.name == "onReceive" && it.parameterTypes == listOf("Landroid/content/Context;", "Landroid/content/Intent;")
+        it.name == "onReceive" && it.parameterTypes.map { p -> p.toString() } == listOf("Landroid/content/Context;", "Landroid/content/Intent;")
     }.addInstructions(0, "return-void")
 
     val managerType = managerHits.distinct().singleOrNull()
@@ -380,7 +374,7 @@ private fun patchAdsTracking() {
     val record = manager.methods.singleOrNull {
         !AccessFlags.STATIC.isSet(it.accessFlags) &&
             it.returnType == "V" &&
-            it.parameterTypes == listOf(
+            it.parameterTypes.map { p -> p.toString() } == listOf(
                 "I", "I", "I", "J",
                 "Ljava/lang/String;", "Ljava/lang/String;", "Ljava/lang/String;", "Ljava/util/ArrayList;",
             )
@@ -394,7 +388,7 @@ private fun patchAdsTracking() {
             !m.parameterTypes[0].toString().startsWith("Ljava/") &&
             m.implementation?.instructions?.any { insn ->
                 val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
-                ref?.name == "execute" && ref.parameterTypes == listOf("Ljava/lang/Runnable;")
+                ref?.name == "execute" && ref.parameterTypes.map { p -> p.toString() } == listOf("Ljava/lang/Runnable;")
             } == true
     } ?: throw PatchException("Disable telemetry: could not locate AdsTrackingManager enqueue method")
     enqueue.addInstructions(0, "return-void")

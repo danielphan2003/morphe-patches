@@ -42,7 +42,7 @@ val keepRecalledMessagesPatch = bytecodePatch(
         // and configure resolved target metadata in MainApplication.onCreate (has plenty of locals).
         val appCls = mutableClassDefBy(MAIN_APPLICATION)
         val attach = appCls.methods.singleOrNull {
-            it.name == "attachBaseContext" && it.parameterTypes == listOf("Landroid/content/Context;")
+            it.name == "attachBaseContext" && it.parameterTypes.map { p -> p.toString() } == listOf("Landroid/content/Context;")
         } ?: throw PatchException("Keep recalled messages: missing MainApplication.attachBaseContext")
         attach.addInstructions(
             0,
@@ -68,7 +68,7 @@ val keepRecalledMessagesPatch = bytecodePatch(
             !AccessFlags.STATIC.isSet(it.accessFlags) &&
                 it.name == applyMethodName &&
                 it.returnType == "V" &&
-                it.parameterTypes == listOf(applyParamType)
+                it.parameterTypes.map { p -> p.toString() } == listOf(applyParamType)
         }
         applyMethod.addInstructions(
             0,
@@ -108,8 +108,7 @@ val keepRecalledMessagesPatch = bytecodePatch(
     }
 }
 
-context(_: BytecodePatchContext)
-private fun findRecallDbWrite(): Method {
+private fun BytecodePatchContext.findRecallDbWrite(): Method {
     val hits = ArrayList<Method>()
     classDefForEach { cls ->
         for (m in cls.methods) {
@@ -130,8 +129,7 @@ private fun findRecallDbWrite(): Method {
         ?: throw PatchException("Keep recalled messages: expected 1 recall DB write method, found ${hits.size}")
 }
 
-context(_: BytecodePatchContext)
-private fun findMessageTextField(messageType: String): String {
+private fun BytecodePatchContext.findMessageTextField(messageType: String): String {
     val counts = LinkedHashMap<String, Int>()
     classDefForEach { cls ->
         for (m in cls.methods) {
@@ -180,16 +178,14 @@ private fun findMessageTextField(messageType: String): String {
         ?: throw PatchException("Keep recalled messages: expected 1 text field in $messageType->$getterName, found $fields")
 }
 
-context(_: BytecodePatchContext)
-private fun findMessageIdField(messageType: String): String {
+private fun BytecodePatchContext.findMessageIdField(messageType: String): String {
     val msgCls = classDefBy(messageType)
     val idFields = msgCls.instanceFields.filter { it.type.endsWith("/MessageId;") }
     return idFields.singleOrNull()?.name
         ?: throw PatchException("Keep recalled messages: expected 1 MessageId field on $messageType, found ${idFields.map { it.name }}")
 }
 
-context(_: BytecodePatchContext)
-private fun findMessageIsMineMethod(messageType: String): String {
+private fun BytecodePatchContext.findMessageIsMineMethod(messageType: String): String {
     val msgCls = classDefBy(messageType)
     val hits = msgCls.methods.filter { m ->
         if (AccessFlags.STATIC.isSet(m.accessFlags)) return@filter false
@@ -207,8 +203,7 @@ private fun findMessageIsMineMethod(messageType: String): String {
         ?: throw PatchException("Keep recalled messages: expected 1 isMine method on $messageType, found ${hits.map { it.name }}")
 }
 
-context(_: BytecodePatchContext)
-private fun findRecallApply(dbWrite: Method): Triple<String, String, String> {
+private fun BytecodePatchContext.findRecallApply(dbWrite: Method): Triple<String, String, String> {
     val hits = ArrayList<Triple<String, String, String>>()
     classDefForEach { cls ->
         for (m in cls.methods) {
@@ -220,7 +215,7 @@ private fun findRecallApply(dbWrite: Method): Triple<String, String, String> {
                     ref.definingClass == dbWrite.definingClass &&
                     ref.name == dbWrite.name &&
                     ref.returnType == dbWrite.returnType &&
-                    ref.parameterTypes == dbWrite.parameterTypes
+                    ref.parameterTypes.map { it.toString() } == dbWrite.parameterTypes.map { it.toString() }
             } == true
             if (callsDbWrite) {
                 hits += Triple(cls.type, m.name, m.parameterTypes[0].toString())
@@ -231,11 +226,10 @@ private fun findRecallApply(dbWrite: Method): Triple<String, String, String> {
         ?: throw PatchException("Keep recalled messages: expected 1 recall apply method, found $hits")
 }
 
-context(_: BytecodePatchContext)
-private fun findMessageBuilder(messageType: String): Pair<String, String> {
+private fun BytecodePatchContext.findMessageBuilder(messageType: String): Pair<String, String> {
     val msgCls = classDefBy(messageType)
     val ctors = msgCls.methods.filter {
-        it.name == "<init>" && it.parameterTypes.size == 2 && it.parameterTypes[0] == "I"
+        it.name == "<init>" && it.parameterTypes.size == 2 && it.parameterTypes[0].toString() == "I"
     }.map { it.parameterTypes.joinToString("") }.toSet()
     if (ctors.isEmpty()) {
         throw PatchException("Keep recalled messages: no 2-arg (I, ...) constructors on $messageType")
