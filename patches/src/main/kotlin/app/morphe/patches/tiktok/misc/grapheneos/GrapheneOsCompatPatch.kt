@@ -24,6 +24,13 @@ private const val SHADOWHOOK_CLASS = "Lcom/bytedance/shadowhook/ShadowHook;"
 private const val BYTEHOOK_CLASS = "Lcom/bytedance/android/bytehook/ByteHook;"
 private const val VMSDK_MONITOR_CLASS = "Lcom/bytedance/vmsdk/monitor/VmSdkMonitor;"
 private const val ZOIN_MODULE_MANAGER_CLASS = "Lcom/bytedance/zoin/model/ModuleManager;"
+private const val VE_CONFIG_CENTER_CLASS = "Lcom/ss/android/vesdk/VEConfigCenter;"
+private val VE_AAUDIO_CONFIG_KEYS = listOf(
+    "ve_enable_aaudio_for_opensl",
+    "ve_enable_aaudio_for_audio_track",
+    "ve_enable_aaudio_unit",
+    "ve_fix_crash_in_te_audio_sles_play_unit",
+)
 private const val DEX_FILE_TYPE = "Ldalvik/system/DexFile;"
 private const val BYTE_BUFFER_WRAP = "Ljava/nio/ByteBuffer;->wrap([B)Ljava/nio/ByteBuffer;"
 
@@ -1027,7 +1034,8 @@ internal val grapheneOsNativeCompatPatch = rawResourcePatch {
 @Suppress("unused")
 val grapheneOsCompatPatch = bytecodePatch(
     name = "GrapheneOS exploit protection compatibility",
-    description = "Fixes Arm MTE crashes in PrimJS/Lynx/Wasm (libquick.so, libnapi.so, liblynx.so, libwasm.so, requires ARMv8.5-A MTE CPU) " +
+    description = "Fixes Arm MTE crashes in PrimJS/Lynx/Wasm (libquick.so, libnapi.so, liblynx.so, libwasm.so, requires ARMv8.5-A MTE CPU), " +
+        "switches VESDK audio playback from OpenSL ES (which has a buffer-queue UAF under MTE) to AAudio, " +
         "and avoids denied memory dynamic code loading calls (ShadowHook, ByteHook, Jato RWX mprotect, and in-memory DexFile).",
     default = false,
 ) {
@@ -1127,10 +1135,67 @@ val grapheneOsCompatPatch = bytecodePatch(
             val reg = getSettingsFlag.getInstruction<OneRegisterInstruction>(idx).registerA
             getSettingsFlag.addInstructions(idx, "or-int/lit16 v$reg, v$reg, 0x100")
         }
+
+        // 5. Switch VESDK audio playback from OpenSL ES (TEOpenSLAudioPlayer / TEAudioSLESPlayUnit,
+        // which can trigger SEGV_MTESERR in AudioTrackCallback::onMoreData when an enqueued buffer
+        // is freed before OpenSL finishes reading it) to AAudio, and enable ByteDance's own
+        // TEAudioSLESPlayUnit callback crash guard as defense in depth.
+        val veConfigCenter = mutableClassDefBy(VE_CONFIG_CENTER_CLASS)
+
+        val veUpdateValue = veConfigCenter.methods.singleOrNull { m ->
+            m.name == "updateValue" && !AccessFlags.STATIC.isSet(m.accessFlags) &&
+                m.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/String;", "Ljava/lang/Object;") &&
+                m.returnType == "Ljava/lang/Object;"
+        } ?: throw PatchException("GrapheneOS compat: VEConfigCenter.updateValue(String, Object) not found")
+        val updateGuardSmali = buildString {
+            for ((i, key) in VE_AAUDIO_CONFIG_KEYS.withIndex()) {
+                appendLine("const-string v0, \"$key\"")
+                appendLine("invoke-virtual {v0, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z")
+                appendLine("move-result v0")
+                appendLine("if-eqz v0, :ve_upd_next_$i")
+                appendLine("sget-object p2, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;")
+                appendLine("goto :ve_upd_done")
+                appendLine(":ve_upd_next_$i")
+            }
+            appendLine(":ve_upd_done")
+        }.trimEnd()
+        veUpdateValue.addInstructions(0, updateGuardSmali)
+
+        val veGetBool = veConfigCenter.methods.singleOrNull { m ->
+            m.name == "getValue" && !AccessFlags.STATIC.isSet(m.accessFlags) &&
+                m.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/String;", "Z") &&
+                m.returnType == "Ljava/lang/Boolean;"
+        } ?: throw PatchException("GrapheneOS compat: VEConfigCenter.getValue(String, boolean) not found")
+        val getBoolGuardSmali = buildString {
+            for ((i, key) in VE_AAUDIO_CONFIG_KEYS.withIndex()) {
+                appendLine("const-string v0, \"$key\"")
+                appendLine("invoke-virtual {v0, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z")
+                appendLine("move-result v0")
+                appendLine("if-eqz v0, :ve_get_next_$i")
+                appendLine("sget-object v0, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;")
+                appendLine("return-object v0")
+                appendLine(":ve_get_next_$i")
+            }
+        }.trimEnd()
+        veGetBool.addInstructions(0, getBoolGuardSmali)
+
+        val veEmendCoconfig = veConfigCenter.methods.singleOrNull { m ->
+            m.name == "emendCoconfig" && !AccessFlags.STATIC.isSet(m.accessFlags) &&
+                m.parameterTypes.isEmpty() && m.returnType == "V"
+        } ?: throw PatchException("GrapheneOS compat: VEConfigCenter.emendCoconfig() not found")
+        val emendSmali = buildString {
+            appendLine("sget-object v1, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;")
+            for (key in VE_AAUDIO_CONFIG_KEYS) {
+                appendLine("const-string v0, \"$key\"")
+                appendLine("invoke-virtual {p0, v0, v1}, $VE_CONFIG_CENTER_CLASS->updateValue(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;")
+                appendLine("invoke-virtual {p0, v0}, $VE_CONFIG_CENTER_CLASS->updateConfigToNative(Ljava/lang/String;)V")
+            }
+        }.trimEnd()
+        veEmendCoconfig.addInstructions(0, emendSmali)
     }
 
     finalize {
-        // 5. Update hardcoded Zoin metadata key, liblynx.so checkNumber, and liblynxsuit.so blockEndOffset in ModuleManager.
+        // 6. Update hardcoded Zoin metadata key, liblynx.so checkNumber, and liblynxsuit.so blockEndOffset in ModuleManager.
         val update = pendingZoinLynxUpdate
             ?: throw PatchException("GrapheneOS compat: Zoin lynxsuit metadata update not computed")
         pendingZoinLynxUpdate = null
