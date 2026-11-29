@@ -9,8 +9,10 @@ import app.morphe.patcher.patch.bytecodePatch
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
@@ -134,27 +136,71 @@ private fun BytecodePatchContext.findMessageTextField(messageType: String): Stri
     classDefForEach { cls ->
         for (m in cls.methods) {
             val insns = m.implementation?.instructions ?: continue
+            val getMsgRegs = HashSet<Int>()
             var lastInvoke: MethodReference? = null
-            for (insn in insns) {
-                val ref = (insn as? ReferenceInstruction)?.reference
-                when (ref) {
-                    is MethodReference -> {
-                        if (ref.definingClass == messageType &&
-                            ref.parameterTypes.isEmpty() &&
-                            ref.returnType == "Ljava/lang/String;"
-                        ) {
-                            lastInvoke = ref
-                        } else if (ref.name != "checkNotNullExpressionValue") {
-                            lastInvoke = null
+            var lastInvokeAt = -10
+            var resultReg = -1
+            var resultMethod: MethodReference? = null
+            var resultAt = -10
+
+            for ((idx, insn) in insns.withIndex()) {
+                when (insn.opcode) {
+                    Opcode.CONST_STRING, Opcode.CONST_STRING_JUMBO -> {
+                        val reg = (insn as OneRegisterInstruction).registerA
+                        val s = ((insn as ReferenceInstruction).reference as StringReference).string
+                        if (s == "getMessage(...)") {
+                            getMsgRegs.add(reg)
+                        } else {
+                            getMsgRegs.remove(reg)
                         }
                     }
 
-                    is StringReference -> {
-                        if (ref.string == "getMessage(...)" && lastInvoke != null) {
-                            counts[lastInvoke!!.name] = (counts[lastInvoke!!.name] ?: 0) + 1
-                            lastInvoke = null
+                    Opcode.MOVE_RESULT_OBJECT -> {
+                        val reg = (insn as OneRegisterInstruction).registerA
+                        getMsgRegs.remove(reg)
+                        if (lastInvokeAt == idx - 1 && lastInvoke != null) {
+                            resultReg = reg
+                            resultMethod = lastInvoke
+                            resultAt = idx
                         }
                     }
+
+                    Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_SUPER, Opcode.INVOKE_DIRECT,
+                    Opcode.INVOKE_STATIC, Opcode.INVOKE_INTERFACE,
+                    Opcode.INVOKE_VIRTUAL_RANGE, Opcode.INVOKE_SUPER_RANGE, Opcode.INVOKE_DIRECT_RANGE,
+                    Opcode.INVOKE_STATIC_RANGE, Opcode.INVOKE_INTERFACE_RANGE -> {
+                        val ref = (insn as ReferenceInstruction).reference as? MethodReference
+                        val (arg0, arg1) = when (insn) {
+                            is FiveRegisterInstruction -> {
+                                val a0 = if (insn.registerCount >= 1) insn.registerC else -1
+                                val a1 = if (insn.registerCount >= 2) insn.registerD else -1
+                                a0 to a1
+                            }
+
+                            is RegisterRangeInstruction -> {
+                                val a0 = if (insn.registerCount >= 1) insn.startRegister else -1
+                                val a1 = if (insn.registerCount >= 2) insn.startRegister + 1 else -1
+                                a0 to a1
+                            }
+
+                            else -> -1 to -1
+                        }
+                        val rm = resultMethod
+                        if (rm != null &&
+                            (resultAt == idx - 1 || resultAt == idx - 2) &&
+                            arg0 == resultReg &&
+                            arg1 in getMsgRegs &&
+                            rm.definingClass == messageType &&
+                            rm.parameterTypes.isEmpty() &&
+                            rm.returnType == "Ljava/lang/String;"
+                        ) {
+                            counts[rm.name] = (counts[rm.name] ?: 0) + 1
+                        }
+                        lastInvoke = ref
+                        lastInvokeAt = idx
+                    }
+
+                    else -> Unit
                 }
             }
         }
