@@ -11,7 +11,6 @@ import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
-import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
@@ -104,24 +103,19 @@ private fun BytecodePatchContext.patchFeedPreCheck() {
             it.parameterTypes.map { p -> p.toString() } == listOf("Lorg/json/JSONObject;") &&
             it.returnType == "Z"
     }
-    val impl = method.implementation ?: throw PatchException("Hide ads: feed pre-check has no code")
-    val returnIndices = impl.instructions.withIndex()
-        .filter { (_, insn) -> insn.opcode == Opcode.RETURN }
-        .map { it.index }
-        .reversed()
-    if (returnIndices.isEmpty()) {
-        throw PatchException("Hide ads: feed pre-check has no return instruction")
-    }
-    for (idx in returnIndices) {
-        val reg = (impl.instructions[idx] as OneRegisterInstruction).registerA
-        method.addInstructions(
-            idx,
-            """
-                invoke-static { v$reg, p0 }, $AD_HOOKS->keepFeedItem(ZLorg/json/JSONObject;)Z
-                move-result v$reg
-            """,
-        )
-    }
+    // Check sponsored at method entry before R8 reuses p0 for a JSONArray inside the body.
+    method.addInstructions(
+        0,
+        """
+            invoke-static/range { p0 .. p0 }, $AD_HOOKS->isSponsored(Lorg/json/JSONObject;)Z
+            move-result v0
+            if-eqz v0, :not_sponsored
+            const/4 v0, 0x0
+            return v0
+            :not_sponsored
+            nop
+        """,
+    )
 }
 
 private fun BytecodePatchContext.patchFeedZinstantCard() {
