@@ -192,7 +192,7 @@ val bypassSignatureCheckPatch = bytecodePatch(
         val classesToRewrite = ArrayList<String>()
 
         classDefForEach { cls ->
-            if (cls.type == SIGNATURE_SPOOF_CLASS) return@classDefForEach
+            if (cls.type.startsWith("Lapp/danielphan2003/patches/zalo/")) return@classDefForEach
             val hasCall = cls.methods.any { method ->
                 method.implementation?.instructions?.any { insn ->
                     val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference
