@@ -1,5 +1,6 @@
 package app.morphe.patches.tiktok.misc.update
 
+import app.danielphan2003.patches.zalo.shared.Constants.COMPATIBILITY_ZALO
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.intOption
 import app.morphe.patcher.patch.resourcePatch
@@ -8,11 +9,11 @@ import app.morphe.patches.shared.compat.AppCompatibilities
 @Suppress("unused")
 val changeVersionCodePatch = resourcePatch(
     name = "Change version code",
-    description = "Sets android:versionCode in AndroidManifest.xml so a rebuild of the same TikTok release installs as an update.",
+    description = "Sets android:versionCode in AndroidManifest.xml so a rebuild of the same release installs as an update.",
     default = false,
 ) {
     category("Performance")
-    compatibleWith(*AppCompatibilities.tiktokAndSea())
+    compatibleWith(*AppCompatibilities.tiktokAndSea(), COMPATIBILITY_ZALO)
 
     val versionCodeOption by intOption(
         key = "versionCode",
