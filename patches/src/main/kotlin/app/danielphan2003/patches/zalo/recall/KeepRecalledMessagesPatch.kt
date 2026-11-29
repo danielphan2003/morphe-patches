@@ -132,6 +132,30 @@ private fun BytecodePatchContext.findRecallDbWrite(): Method {
 }
 
 private fun BytecodePatchContext.findMessageTextField(messageType: String): String {
+    val msgCls = classDefBy(messageType)
+
+    // Primary: ChatContent.toString() prints "msg='" immediately followed by reading the text field.
+    msgCls.methods.singleOrNull {
+        it.name == "toString" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/String;"
+    }?.implementation?.instructions?.let { insns ->
+        var sawMsgLabel = false
+        for (insn in insns) {
+            val ref = (insn as? ReferenceInstruction)?.reference
+            if (ref is StringReference) {
+                if (ref.string == "msg='") {
+                    sawMsgLabel = true
+                } else if (sawMsgLabel) {
+                    sawMsgLabel = false
+                }
+            } else if (sawMsgLabel && insn.opcode == Opcode.IGET_OBJECT && ref is FieldReference &&
+                ref.definingClass == messageType && ref.type == "Ljava/lang/String;"
+            ) {
+                return ref.name
+            }
+        }
+    }
+
+    // Fallback: Kotlin null-check assertion string "getMessage(...)" after calling the text getter.
     val counts = LinkedHashMap<String, Int>()
     classDefForEach { cls ->
         for (m in cls.methods) {
@@ -206,9 +230,8 @@ private fun BytecodePatchContext.findMessageTextField(messageType: String): Stri
         }
     }
     val getterName = counts.maxByOrNull { it.value }?.key
-        ?: throw PatchException("Keep recalled messages: could not find getMessage(...) getter on $messageType")
+        ?: throw PatchException("Keep recalled messages: could not find message text field on $messageType")
 
-    val msgCls = classDefBy(messageType)
     val getter = msgCls.methods.singleOrNull {
         it.name == getterName && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/String;"
     } ?: throw PatchException("Keep recalled messages: getter $messageType->$getterName missing")
